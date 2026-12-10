@@ -2,6 +2,7 @@
 
 from .contracts import (
     BenchmarkResult,
+    CrossVersionContinuationReport,
     FiveWayParityReport,
     ModeOutcome,
     RollbackReplayReport,
@@ -10,6 +11,7 @@ from .service import FilmReplayService, generate_synthetic_roll_stream
 
 __all__ = [
     "BenchmarkResult",
+    "CrossVersionContinuationReport",
     "FilmReplayService",
     "FiveWayParityReport",
     "ModeOutcome",

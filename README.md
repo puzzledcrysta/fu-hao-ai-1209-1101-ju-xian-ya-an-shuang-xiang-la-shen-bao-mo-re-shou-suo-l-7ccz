@@ -27,7 +27,7 @@ PYTHONPATH=src python3 -m pi_shrink_align.cli demo
 # Streaming throughput and bounded-memory tracemalloc benchmark
 PYTHONPATH=src python3 -m pi_shrink_align.cli bench --items 600 --batches 30
 
-# Five-way numeric parity and concurrent rollback isolation fault replay
+# Five-way numeric parity, cross-version continuation parity, and concurrent rollback isolation fault replay
 PYTHONPATH=src python3 -m pi_shrink_align.cli fault-replay
 
 # Start the local HTTP API server on port 18480
@@ -45,9 +45,9 @@ PYTHONPATH=src python3 -m pi_shrink_align.cli serve --host 127.0.0.1 --port 1848
 | `zone_reducer` | Canonical-key sorted high-precision multi-zone reduction achieving `< 1e-11` numerical equivalence across batching and shard layouts |
 | `web_guard` | Cross-zone thermal residual gate, robust oven-zone down-weighting, and safety quarantine arbitration |
 | `shrink_updater` | Micro-batch gradient accumulation, L2-regularized shrinkage weight step, norm clipping, and decaying learning-rate schedule |
-| `recipe_vault` | SQLite WAL persistence (`film_recipe_versions`, `shrink_checkpoints`, `committed_roll_batches`, `quarantined_zones`) with optimistic locking, idempotent batch commits, and rollback isolation |
-| `shrink_reconcile` | Pre/post-batch parity digest verification, observable drift metrics, and anomalous batch hold |
-| `film_replay` | Five-way parity fuzzer (single, micro, full, shuffled, sharded), rollback dirty-state replay, and `tracemalloc` benchmark |
+| `recipe_vault` | SQLite WAL persistence (`film_recipe_versions`, `shrink_checkpoints`, `committed_roll_batches`, `quarantined_zones`, `roll_recipe_bindings`) with optimistic locking, idempotent batch commits, roll-to-recipe pinning across oven switches, and rollback isolation |
+| `shrink_reconcile` | Pre/post-batch parity digest verification, observable drift metrics, anomalous batch hold, and rollback-safe current-result purification |
+| `film_replay` | Five-way parity fuzzer (single, micro, full, shuffled, sharded), cross-version continuation parity, rollback dirty-state replay, and `tracemalloc` benchmark |
 
 ## HTTP API Endpoints
 
@@ -55,10 +55,10 @@ PYTHONPATH=src python3 -m pi_shrink_align.cli serve --host 127.0.0.1 --port 1848
 | --- | --- | --- |
 | `GET` | `/healthz` | Service health check and active checkpoint summary |
 | `GET` | `/routes` | JSON inventory of registered API routes |
-| `POST` | `/api/film/batches` | Ingest a polyimide roll sensor micro-batch, run guard & reconciliation, and commit atomically |
-| `GET` | `/api/film/versions` | List pinned scaling recipe versions, active checkpoints, and recent roll batches |
+| `POST` | `/api/film/batches` | Ingest a polyimide roll sensor micro-batch, resolve each roll's pinned recipe, run guard & reconciliation, and commit atomically |
+| `GET` | `/api/film/versions` | List pinned scaling recipe versions, active checkpoints, recent roll batches, and roll-recipe bindings |
 | `POST` | `/api/film/rollback` | Roll back active model state to a target checkpoint with dirty-state isolation |
-| `GET` | `/api/film/reconcile` | Inspect latest parity reconciliation digest and quarantined oven zones |
+| `GET` | `/api/film/reconcile` | Inspect the latest in-force parity reconciliation digest and active quarantined oven zones |
 
 ## Specifications & Design Notes
 

@@ -59,6 +59,47 @@ class ShrinkAlignApp:
     def close(self) -> None:
         self._vault.close()
 
+    def switch_active_recipe(
+        self,
+        recipe_name: str,
+        feature_means,
+        feature_stds,
+        sentinels=None,
+        min_std_floor: float = 1e-9,
+        notes: str = "",
+    ) -> Dict[str, Any]:
+        """Activate a new oven recipe and seed a matching checkpoint in one atomic step.
+
+        Existing rolls keep their pinned recipe and continue on it; unseen rolls are pinned
+        to this recipe on their next batch. The checkpoint step lineage is preserved so the
+        optimistic step-index lock and rollback history stay coherent across the switch.
+        """
+        with self._lock:
+            active_ckpt = self._vault.get_active_checkpoint()
+            recipe = self._vault.register_recipe_version(
+                recipe_name=recipe_name,
+                feature_means=feature_means,
+                feature_stds=feature_stds,
+                sentinels=self._scaler._default_sentinels if sentinels is None else sentinels,
+                min_std_floor=min_std_floor,
+                activate=True,
+                notes=notes,
+            )
+            seed_ckpt = self._vault.seed_recipe_switch_checkpoint(
+                recipe.version_id,
+                bias=active_ckpt.bias,
+                coeffs=active_ckpt.coeffs,
+                l2_reg=active_ckpt.l2_reg,
+                base_lr=active_ckpt.base_lr,
+                step_index=active_ckpt.step_index,
+            )
+            return {
+                "status": "recipe_switched",
+                "recipe": asdict(recipe),
+                "checkpoint": asdict(seed_ckpt),
+                "carried_step_index": active_ckpt.step_index,
+            }
+
     def _ensure_seeded(self) -> None:
         if self._vault.list_recipe_versions():
             return
@@ -88,14 +129,45 @@ class ShrinkAlignApp:
                 "recipes": [asdict(r) for r in self._vault.list_recipe_versions()],
                 "checkpoints": [asdict(c) for c in self._vault.list_checkpoints()],
                 "batches": [asdict(b) for b in self._vault.list_committed_batches()],
+                "roll_bindings": [asdict(b) for b in self._vault.list_roll_bindings()],
             }
 
     def reconcile_status(self) -> Dict[str, Any]:
         with self._lock:
+            digest = self._reconciler.latest_digest
+            if digest is not None and not self._vault.is_batch_effective(digest.batch_id):
+                self._reconciler.invalidate_latest_digest()
+                digest = None
             return {
-                "latest_digest": self._reconciler.digest_to_dict(),
+                "latest_digest": self._reconciler.digest_to_dict(digest),
                 "quarantined_zones": [asdict(q) for q in self._vault.list_quarantined_zones(active_only=True)],
             }
+
+    def _primary_roll_id(self, observations) -> str:
+        """Deterministically select the roll driving the batch-level digest and audit fields."""
+        roll_ids = sorted({obs.roll_id for obs in observations if not obs.is_padded})
+        return roll_ids[0] if roll_ids else ""
+
+    def _resolve_roll_recipes(self, observations) -> Dict[str, Any]:
+        """Resolve the pinned (or newly active) scaling recipe for every roll in the batch."""
+        recipes: Dict[str, Any] = {}
+        for roll_id in sorted({obs.roll_id for obs in observations}):
+            pinned_version_id = self._vault.resolve_roll_recipe_version_id(roll_id)
+            recipes[roll_id] = self._vault.get_recipe_version(
+                version_id=None if pinned_version_id is None else pinned_version_id
+            )
+        return recipes
+
+    def _transform_per_roll(self, observations, recipes):
+        """Scale each roll with its own pinned recipe; ordering keys keep the merge canonical."""
+        grouped: Dict[str, list] = {}
+        for obs in observations:
+            grouped.setdefault(obs.roll_id, []).append(obs)
+        scaled = []
+        for roll_id in sorted(grouped):
+            bundle = self._scaler.transform_batch(grouped[roll_id], recipe=recipes[roll_id])
+            scaled.extend(bundle.records)
+        return tuple(scaled)
 
     def ingest_batch(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
         """Process, guard, reconcile, and atomically commit one film sensor batch."""
@@ -112,29 +184,52 @@ class ShrinkAlignApp:
 
         with self._lock:
             active_ckpt = self._vault.get_active_checkpoint()
-            expected_v = int(payload.get("expected_version_id", active_ckpt.version_id))
-            expected_step = int(payload.get("expected_step_index", active_ckpt.step_index))
             try:
                 intake_rep = self._intake.ingest(records_raw, cutoff_val, mb_size, fixed_width)
             except (TypeError, ValueError) as exc:
                 return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": f"invalid records: {exc}"}
 
-            recipe = self._vault.get_recipe_version(version_id=expected_v)
-            bundle = self._scaler.transform_batch(intake_rep.accepted, recipe=recipe)
+            roll_id = self._primary_roll_id(intake_rep.accepted)
+            roll_recipes = self._resolve_roll_recipes(intake_rep.accepted)
+            binding = self._vault.get_roll_binding(roll_id) if roll_id else None
+            if binding is not None:
+                expected_v = binding.recipe_version_id
+                recipe_pinned = True
+            else:
+                expected_v = int(payload.get("expected_version_id", active_ckpt.version_id))
+                recipe_pinned = False
+            expected_step = int(payload.get("expected_step_index", active_ckpt.step_index))
+            primary_recipe = self._vault.get_recipe_version(version_id=expected_v)
+            primary_recipe_name = primary_recipe.recipe_name
+
+            bundle_records = self._transform_per_roll(intake_rep.accepted, roll_recipes)
             w_before = ShrinkageModelWeights(
                 active_ckpt.bias, active_ckpt.coeffs, active_ckpt.step_index,
-                active_ckpt.version_id, active_ckpt.l2_reg, active_ckpt.base_lr,
+                expected_v, active_ckpt.l2_reg, active_ckpt.base_lr,
             )
-            z_sums = self._reducer.summarize_by_zone(bundle.records, w_before.bias, w_before.coeffs)
-            guard_rep = self._guard.arbitrate_zones(z_sums, self._guard.resolve_zone_rolls(bundle.records))
-            micro_bundles = [self._scaler.transform_batch(sl.observations, recipe=recipe).records for sl in intake_rep.slices]
+            z_sums = self._reducer.summarize_by_zone(bundle_records, w_before.bias, w_before.coeffs)
+            guard_rep = self._guard.arbitrate_zones(z_sums, self._guard.resolve_zone_rolls(bundle_records))
+            micro_bundles = [
+                self._transform_per_roll(sl.observations, roll_recipes) for sl in intake_rep.slices
+            ]
+            previous_digest = self._reconciler.latest_digest
             step = self._updater.step_from_micro_batches(w_before, micro_bundles, guard_report=guard_rep)
-            rec_digest = self._reconciler.reconcile_batch(batch_id, bundle.records, step, guard_report=guard_rep)
+            # Compute the digest without advancing the persisted cursor; the cursor only
+            # moves once the batch is actually committed below. Held/conflicting requests
+            # therefore cannot overwrite the reconciliation view of the in-force result.
+            candidate_digest = self._reconciler.reconcile_batch(
+                batch_id, bundle_records, step, guard_report=guard_rep
+            )
+            self._reconciler.restore_latest_digest(previous_digest)
 
-            if rec_digest.hold_batch:
+            if candidate_digest.hold_batch:
                 return HTTPStatus.UNPROCESSABLE_ENTITY, {
                     "status": "held", "batch_id": batch_id,
-                    "reconcile": self._reconciler.digest_to_dict(rec_digest),
+                    "roll_id": roll_id,
+                    "recipe_version_id": expected_v,
+                    "recipe_name": primary_recipe_name,
+                    "recipe_pinned": recipe_pinned,
+                    "reconcile": self._reconciler.digest_to_dict(candidate_digest),
                     "quarantined_zones": [asdict(q) for q in guard_rep.quarantines],
                 }
 
@@ -145,16 +240,33 @@ class ShrinkAlignApp:
                     step.after_weights.bias, step.after_weights.coeffs, step.after_weights.l2_reg,
                     step.after_weights.base_lr, step.valid_count, step.total_weight,
                     quarantines=self._guard.to_vault_quarantine_tuples(guard_rep),
+                    roll_id=roll_id,
+                    roll_ids=sorted(roll_recipes.keys()),
                 )
             except (OptimisticLockError, BatchConflictError) as exc:
-                return HTTPStatus.CONFLICT, {"error": str(exc), "batch_id": batch_id}
+                return HTTPStatus.CONFLICT, {
+                    "error": str(exc), "batch_id": batch_id, "roll_id": roll_id,
+                    "recipe_version_id": expected_v, "recipe_name": primary_recipe_name,
+                    "recipe_pinned": recipe_pinned,
+                }
+
+            if receipt.idempotent_replay:
+                # Replays must not move the "latest" reconciliation cursor backwards.
+                response_digest = previous_digest
+            else:
+                self._reconciler.restore_latest_digest(candidate_digest)
+                response_digest = candidate_digest
 
             return HTTPStatus.OK, {
                 "status": "idempotent_replay" if receipt.idempotent_replay else "committed",
                 "batch_id": receipt.batch_id, "idempotent_replay": receipt.idempotent_replay,
+                "roll_id": roll_id,
+                "recipe_version_id": receipt.recipe_version_id,
+                "recipe_name": self._vault.get_recipe_version(receipt.recipe_version_id).recipe_name,
+                "recipe_pinned": receipt.recipe_pinned,
                 "dropped_future_count": intake_rep.dropped_future_count,
                 "checkpoint": asdict(receipt.checkpoint),
-                "reconcile": self._reconciler.digest_to_dict(rec_digest),
+                "reconcile": self._reconciler.digest_to_dict(response_digest),
                 "quarantined_count": receipt.quarantined_count,
             }
 
@@ -172,6 +284,7 @@ class ShrinkAlignApp:
                 report = self._vault.rollback_to_checkpoint(target_id, reason=reason)
             except KeyError as exc:
                 return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+            self._reconciler.invalidate_latest_digest()
             return HTTPStatus.OK, {
                 "status": "rolled_back", "restored_checkpoint": asdict(report.restored_checkpoint),
                 "restored_version_id": report.restored_version_id,

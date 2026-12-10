@@ -64,6 +64,34 @@ class TestFilmReplay(unittest.TestCase):
         with self.assertRaises(ValueError):
             replay.run_memory_benchmark(num_items=100, num_batches=0)
 
+    def test_cross_version_continuation_matches_whole_roll_pinned_recipe(self) -> None:
+        replay = FilmReplayService(parity_tol=1e-11)
+        rep = replay.run_cross_version_continuation_parity(count=40, seed=3001)
+        self.assertTrue(rep.passed)
+        self.assertNotEqual(rep.pinned_recipe_version_id, rep.active_recipe_version_id)
+        self.assertLessEqual(rep.max_weight_diff, 1e-11)
+        self.assertLessEqual(rep.max_grad_diff, 1e-11)
+        self.assertLessEqual(rep.max_loss_diff, 1e-11)
+        self.assertEqual(rep.reference_step_index, rep.chunked_step_index)
+        self.assertGreater(rep.chunk_count, 1)
+
+    def test_cross_version_long_roll_keeps_memory_and_parity_budget(self) -> None:
+        replay = FilmReplayService()
+        bench = replay.run_cross_version_streaming_benchmark(num_items=300, num_batches=15, seed=4101)
+        self.assertEqual(bench.valid_items_processed, 300)
+        self.assertGreater(bench.items_per_sec, 0.0)
+        # Same bounded-memory ceiling as the existing single-recipe long-roll benchmark.
+        self.assertLess(bench.peak_memory_kib, 25_000.0)
+        self.assertLessEqual(bench.parity_max_diff, 1e-11)
+        self.assertEqual(bench.final_step_index, 15)
+
+    def test_cross_version_streaming_rejects_invalid_args(self) -> None:
+        replay = FilmReplayService()
+        with self.assertRaises(ValueError):
+            replay.run_cross_version_streaming_benchmark(num_items=0, num_batches=5)
+        with self.assertRaises(ValueError):
+            replay.run_cross_version_streaming_benchmark(num_items=100, num_batches=0)
+
 
 if __name__ == "__main__":
     unittest.main()

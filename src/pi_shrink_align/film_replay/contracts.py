@@ -65,3 +65,20 @@ class BenchmarkResult:
     final_bias: float
     final_rmse: float
     parity_max_diff: float
+
+
+@dataclass(frozen=True)
+class CrossVersionContinuationReport:
+    """Parity audit for one roll continued across a recipe switch in shuffled padded chunks."""
+
+    passed: bool
+    tolerance: float
+    roll_id: str
+    pinned_recipe_version_id: int
+    active_recipe_version_id: int
+    chunk_count: int
+    max_weight_diff: float
+    max_grad_diff: float
+    max_loss_diff: float
+    reference_step_index: int
+    chunked_step_index: int

@@ -20,6 +20,7 @@ from pi_shrink_align.zone_reducer.service import ZoneReducerService
 
 from .contracts import (
     BenchmarkResult,
+    CrossVersionContinuationReport,
     FiveWayParityReport,
     ModeOutcome,
     RollbackReplayReport,
@@ -240,6 +241,80 @@ class FilmReplayService:
         finally:
             vault.close()
 
+    def run_cross_version_continuation_parity(
+        self,
+        count: int = 40,
+        seed: int = 3001,
+        roll_id: str = "PI-CROSS-R1",
+        micro_batch_size: int = 6,
+        fixed_width: int = 9,
+    ) -> CrossVersionContinuationReport:
+        """Verify shuffled padded chunks of a roll match a whole-roll pinned-recipe reduction."""
+        import random
+
+        raw_stream, cutoff_ts = generate_synthetic_roll_stream(
+            count=count, seed=seed, roll_id=roll_id, inject_padded=6, inject_future=3
+        )
+        intake = FilmIntakeService(IntakeConfig(cutoff_ts=cutoff_ts, micro_batch_size=micro_batch_size))
+        intake_rep = intake.ingest(raw_stream)
+        vault = RecipeVaultService(":memory:")
+        try:
+            scaler = TensionScalerService(vault=vault)
+            pinned_recipe, _ = scaler.fit_and_register_recipe(intake_rep.accepted, "cross-pinned-v1")
+            # A second, deliberately different recipe becomes active after the "switch".
+            shifted = [
+                type(obs)(**{**obs.__dict__, "oven_temp_c": obs.oven_temp_c + 7.5})
+                for obs in intake_rep.accepted
+            ]
+            active_recipe, _ = scaler.fit_and_register_recipe(shifted, "cross-active-v2")
+            if active_recipe.version_id == pinned_recipe.version_id:
+                raise AssertionError("active and pinned recipe versions must differ")
+
+            w0 = ShrinkageModelWeights(
+                0.22, (0.01, -0.02, 0.015, 0.03, -0.01, 0.005), 0,
+                pinned_recipe.version_id, 1e-3, 0.05,
+            )
+
+            # Reference: whole roll scaled once with the roll's pinned (older) recipe.
+            full_records = scaler.transform_batch(intake_rep.accepted, recipe=pinned_recipe).records
+            reference_step = self._updater.step_from_micro_batches(w0, [full_records])
+
+            # Candidate: shuffled rows split into uneven chunks, each padded to fixed width,
+            # then transformed chunk-by-chunk (per-roll pinned recipe) and accumulated.
+            shuffled = list(intake_rep.accepted)
+            random.Random(seed + 99).shuffle(shuffled)
+            chunked_records = []
+            chunk_count = 0
+            for start in range(0, len(shuffled), 7):
+                chunk = shuffled[start : start + 7]
+                for sl in intake.slice_micro_batches(chunk, micro_batch_size, fixed_width):
+                    grouped = {}
+                    for obs in sl.observations:
+                        grouped.setdefault(obs.roll_id, []).append(obs)
+                    for rid in sorted(grouped):
+                        bundle = scaler.transform_batch(grouped[rid], recipe=pinned_recipe)
+                        chunked_records.append(bundle.records)
+                    chunk_count += 1
+            chunked_step = self._updater.step_from_micro_batches(w0, chunked_records)
+
+            max_w = max([abs(chunked_step.after_weights.bias - reference_step.after_weights.bias)] + [
+                abs(a - b)
+                for a, b in zip(chunked_step.after_weights.coeffs, reference_step.after_weights.coeffs)
+            ])
+            max_g = max([abs(chunked_step.clipped_grad_bias - reference_step.clipped_grad_bias)] + [
+                abs(a - b)
+                for a, b in zip(chunked_step.clipped_grad_coeffs, reference_step.clipped_grad_coeffs)
+            ])
+            max_l = abs(chunked_step.weighted_mse - reference_step.weighted_mse)
+            passed = max(max_w, max_g, max_l) <= self._parity_tol
+            return CrossVersionContinuationReport(
+                passed, self._parity_tol, roll_id, pinned_recipe.version_id, active_recipe.version_id,
+                chunk_count, max_w, max_g, max_l,
+                reference_step.after_weights.step_index, chunked_step.after_weights.step_index,
+            )
+        finally:
+            vault.close()
+
     def run_memory_benchmark(self, num_items: int = 600, num_batches: int = 30, seed: int = 1101) -> BenchmarkResult:
         """Stream items across bounded micro-batches under tracemalloc and report metrics."""
         if num_items <= 0 or num_batches <= 0:
@@ -279,6 +354,89 @@ class FilmReplayService:
             return BenchmarkResult(
                 num_items, num_batches, valid_processed, round(elapsed, 6), round(valid_processed / elapsed, 2),
                 round(peak_bytes / 1024.0, 2), weights.step_index, round(weights.bias, 8), round(last_rmse, 8), max_parity,
+            )
+        finally:
+            if tracemalloc.is_tracing():
+                tracemalloc.stop()
+            vault.close()
+
+    def run_cross_version_streaming_benchmark(
+        self, num_items: int = 600, num_batches: int = 30, seed: int = 4101
+    ) -> BenchmarkResult:
+        """Stream a long roll across a mid-run recipe switch while honoring pinning and budgets.
+
+        Only a bounded number of per-batch records is ever materialized; the roll-recipe
+        binding registry stays O(rolls), so peak memory must remain comparable to the
+        single-recipe :meth:`run_memory_benchmark` budget.
+        """
+        if num_items <= 0 or num_batches <= 0:
+            raise ValueError("num_items and num_batches must be positive")
+        per_batch = max(1, num_items // num_batches)
+        switch_after = max(1, num_batches // 2)
+        intake = FilmIntakeService(IntakeConfig(micro_batch_size=max(2, per_batch // 2)))
+        vault = RecipeVaultService(":memory:")
+        scaler = TensionScalerService(vault=vault)
+        reconciler = ShrinkReconcileService(reducer=self._reducer, updater=self._updater)
+        roll_id = "PI-LONG-CROSS"
+        try:
+            warm_stream, warm_cut = generate_synthetic_roll_stream(
+                count=max(12, per_batch), seed=seed, roll_id=roll_id, inject_padded=2, inject_future=1
+            )
+            recipe_v1, _ = scaler.fit_and_register_recipe(
+                intake.ingest(warm_stream, cutoff_ts=warm_cut).accepted, "long-v1"
+            )
+            weights = ShrinkageModelWeights(0.22, (0.0,) * 6, 0, recipe_v1.version_id, 1e-3, 0.05)
+
+            # The roll is pinned to v1 from its first batch, mirroring the API ledger rule.
+            roll_pinned_version_id: int | None = None
+            active_recipe = recipe_v1
+
+            tracemalloc.start()
+            t0 = time.perf_counter()
+            valid_processed, max_parity, last_rmse, remaining = 0, 0.0, 0.0, num_items
+            for b_idx in range(num_batches):
+                batch_n = remaining if b_idx == num_batches - 1 else min(per_batch, remaining)
+                if batch_n <= 0:
+                    break
+                remaining -= batch_n
+                stream, cut = generate_synthetic_roll_stream(
+                    batch_n, seed + b_idx + 1, roll_id, inject_padded=2, inject_future=1
+                )
+                accepted = intake.ingest(stream, cutoff_ts=cut).accepted
+
+                if b_idx == switch_after:
+                    shifted = [
+                        type(obs)(**{**obs.__dict__, "oven_temp_c": obs.oven_temp_c + 6.0})
+                        for obs in accepted
+                    ]
+                    active_recipe, _ = scaler.fit_and_register_recipe(shifted, "long-v2")
+
+                # Pin on first sight; afterwards ignore the active recipe for this roll.
+                if roll_pinned_version_id is None:
+                    roll_pinned_version_id = active_recipe.version_id
+                    use_recipe = active_recipe
+                else:
+                    use_recipe = vault.get_recipe_version(roll_pinned_version_id)
+
+                bundle = scaler.transform_batch(accepted, recipe=use_recipe)
+                step = self._updater.step_from_zone_shards(weights, bundle.records)
+                if b_idx in (0, num_batches - 1):
+                    rec = reconciler.reconcile_batch(f"long-bench-{b_idx}", bundle.records, step)
+                    max_parity, last_rmse = max(max_parity, rec.parity_max_weight_diff), rec.post_rmse
+                else:
+                    last_rmse = step.weighted_mse ** 0.5
+                weights = step.after_weights
+                valid_processed += step.valid_count
+
+            elapsed = max(time.perf_counter() - t0, 1e-6)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            assert roll_pinned_version_id == recipe_v1.version_id
+            assert active_recipe.version_id != recipe_v1.version_id
+            return BenchmarkResult(
+                num_items, num_batches, valid_processed, round(elapsed, 6),
+                round(valid_processed / elapsed, 2), round(peak_bytes / 1024.0, 2),
+                weights.step_index, round(weights.bias, 8), round(last_rmse, 8), max_parity,
             )
         finally:
             if tracemalloc.is_tracing():

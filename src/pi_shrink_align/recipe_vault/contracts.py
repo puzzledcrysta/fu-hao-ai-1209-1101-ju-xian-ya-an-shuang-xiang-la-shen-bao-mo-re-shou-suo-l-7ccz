@@ -74,6 +74,16 @@ class QuarantinedZoneRecord:
 
 
 @dataclass(frozen=True)
+class RollRecipeBinding:
+    """Immutable audit pin binding a film roll to the oven recipe version it must keep using."""
+
+    roll_id: str
+    recipe_version_id: int
+    first_batch_id: str
+    pinned_ts: float
+
+
+@dataclass(frozen=True)
 class BatchCommitReceipt:
     """Receipt returned after an atomic or idempotent roll batch commit."""
 
@@ -81,6 +91,9 @@ class BatchCommitReceipt:
     checkpoint: ShrinkCheckpointRecord
     idempotent_replay: bool
     quarantined_count: int
+    roll_id: str = ""
+    recipe_version_id: int = 0
+    recipe_pinned: bool = False
 
 
 @dataclass(frozen=True)

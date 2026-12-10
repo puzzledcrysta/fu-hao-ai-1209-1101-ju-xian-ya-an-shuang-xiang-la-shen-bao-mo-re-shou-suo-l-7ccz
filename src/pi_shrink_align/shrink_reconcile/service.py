@@ -52,6 +52,14 @@ class ShrinkReconcileService:
     def latest_digest(self) -> ReconciliationDigest | None:
         return self._latest_digest
 
+    def invalidate_latest_digest(self) -> None:
+        """Forget the in-memory latest digest once its batch is no longer an in-force result."""
+        self._latest_digest = None
+
+    def restore_latest_digest(self, digest: ReconciliationDigest | None) -> None:
+        """Restore a previously observed digest cursor (e.g. after an idempotent batch replay)."""
+        self._latest_digest = digest
+
     def _compute_reference_step(
         self,
         before_weights: ShrinkageModelWeights,

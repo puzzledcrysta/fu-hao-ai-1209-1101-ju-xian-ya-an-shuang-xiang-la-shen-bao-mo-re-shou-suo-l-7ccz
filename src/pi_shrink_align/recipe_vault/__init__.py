@@ -7,6 +7,7 @@ from .contracts import (
     FilmRecipeVersion,
     OptimisticLockError,
     QuarantinedZoneRecord,
+    RollRecipeBinding,
     RollbackReport,
     ShrinkCheckpointRecord,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "OptimisticLockError",
     "QuarantinedZoneRecord",
     "RecipeVaultService",
+    "RollRecipeBinding",
     "RollbackReport",
     "ShrinkCheckpointRecord",
 ]

@@ -14,6 +14,7 @@ from .contracts import (
     FilmRecipeVersion,
     OptimisticLockError,
     QuarantinedZoneRecord,
+    RollRecipeBinding,
     RollbackReport,
     ShrinkCheckpointRecord,
 )
@@ -46,6 +47,11 @@ CREATE TABLE IF NOT EXISTS quarantined_zones (
     roll_id TEXT NOT NULL, zone_id TEXT NOT NULL, reason TEXT NOT NULL,
     metric_value REAL NOT NULL, threshold REAL NOT NULL,
     status TEXT NOT NULL DEFAULT 'active', created_ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS roll_recipe_bindings (
+    roll_id TEXT PRIMARY KEY, recipe_version_id INTEGER NOT NULL,
+    first_batch_id TEXT NOT NULL, pinned_ts REAL NOT NULL,
+    FOREIGN KEY(recipe_version_id) REFERENCES film_recipe_versions(version_id)
 );
 """
 
@@ -97,6 +103,12 @@ class RecipeVaultService:
         return QuarantinedZoneRecord(
             int(r["quarantine_id"]), str(r["batch_id"]), str(r["roll_id"]), str(r["zone_id"]),
             str(r["reason"]), float(r["metric_value"]), float(r["threshold"]), float(r["created_ts"]),
+        )
+
+    def _row_to_binding(self, r: sqlite3.Row) -> RollRecipeBinding:
+        return RollRecipeBinding(
+            str(r["roll_id"]), int(r["recipe_version_id"]),
+            str(r["first_batch_id"]), float(r["pinned_ts"]),
         )
 
     def register_recipe_version(
@@ -184,6 +196,36 @@ class RecipeVaultService:
             raise KeyError("no active shrinkage checkpoint available")
         return self._row_to_checkpoint(row)
 
+    def seed_recipe_switch_checkpoint(
+        self,
+        version_id: int,
+        bias: float,
+        coeffs: Sequence[float],
+        l2_reg: float,
+        base_lr: float,
+        step_index: int,
+        created_ts: float | None = None,
+    ) -> ShrinkCheckpointRecord:
+        """Pin a new recipe while carrying forward the current weights and step lineage."""
+        ts = time.time() if created_ts is None else float(created_ts)
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            self._conn.execute("UPDATE shrink_checkpoints SET is_active = 0;")
+            cur = self._conn.execute(
+                "INSERT INTO shrink_checkpoints (version_id, step_index, bias, coeffs_json, l2_reg, "
+                "base_lr, batch_digest, is_active, created_ts) VALUES (?, ?, ?, ?, ?, ?, 'recipe-switch', 1, ?)",
+                (int(version_id), int(step_index), float(bias), json.dumps([float(v) for v in coeffs]),
+                 float(l2_reg), float(base_lr), ts),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM shrink_checkpoints WHERE checkpoint_id = ?", (cur.lastrowid,)
+            ).fetchone()
+            self._conn.execute("COMMIT;")
+            return self._row_to_checkpoint(row)
+        except Exception:
+            self._conn.execute("ROLLBACK;")
+            raise
+
     def list_checkpoints(self) -> Tuple[ShrinkCheckpointRecord, ...]:
         rows = self._conn.execute("SELECT * FROM shrink_checkpoints ORDER BY checkpoint_id ASC").fetchall()
         return tuple(self._row_to_checkpoint(r) for r in rows)
@@ -200,6 +242,31 @@ class RecipeVaultService:
         rows = self._conn.execute(sql + "ORDER BY quarantine_id ASC").fetchall()
         return tuple(self._row_to_quarantine(r) for r in rows)
 
+    def get_roll_binding(self, roll_id: str) -> RollRecipeBinding | None:
+        """Return the pinned recipe binding for a roll, or None when the roll is unseen."""
+        row = self._conn.execute(
+            "SELECT * FROM roll_recipe_bindings WHERE roll_id = ?", (str(roll_id),)
+        ).fetchone()
+        return None if row is None else self._row_to_binding(row)
+
+    def list_roll_bindings(self) -> Tuple[RollRecipeBinding, ...]:
+        rows = self._conn.execute(
+            "SELECT * FROM roll_recipe_bindings ORDER BY pinned_ts ASC, roll_id ASC"
+        ).fetchall()
+        return tuple(self._row_to_binding(r) for r in rows)
+
+    def resolve_roll_recipe_version_id(self, roll_id: str) -> int | None:
+        """Resolve the pinned recipe version for a known roll; None means pin the active recipe."""
+        binding = self.get_roll_binding(roll_id)
+        return None if binding is None else binding.recipe_version_id
+
+    def is_batch_effective(self, batch_id: str) -> bool:
+        """Return True iff the batch ledger row still represents an in-force committed result."""
+        row = self._conn.execute(
+            "SELECT status FROM committed_roll_batches WHERE batch_id = ?", (str(batch_id),)
+        ).fetchone()
+        return row is not None and str(row["status"]) == "committed"
+
     def commit_checkpoint_atomic(
         self,
         batch_id: str,
@@ -215,8 +282,16 @@ class RecipeVaultService:
         effective_weight: float,
         quarantines: Iterable[Tuple[str, str, str, float, float]] = (),
         committed_ts: float | None = None,
+        roll_id: str = "",
+        roll_ids: Sequence[str] = (),
     ) -> BatchCommitReceipt:
-        """Atomically commit a batch checkpoint with optimistic locking and idempotency."""
+        """Atomically commit a batch checkpoint with optimistic locking and idempotency.
+
+        When ``roll_id`` (or the broader ``roll_ids`` set) is supplied, every unseen roll is
+        pinned to the currently active recipe inside this transaction; a previously pinned
+        roll is allowed to continue on its pinned (possibly non-active) recipe version while
+        the linear step-index lock still guards against stale or out-of-order continuations.
+        """
         ts = time.time() if committed_ts is None else float(committed_ts)
         self._conn.execute("BEGIN IMMEDIATE;")
         try:
@@ -229,7 +304,12 @@ class RecipeVaultService:
                         "SELECT * FROM shrink_checkpoints WHERE checkpoint_id = ?", (existing["checkpoint_id"],)
                     ).fetchone()
                     self._conn.execute("COMMIT;")
-                    return BatchCommitReceipt(batch_id, self._row_to_checkpoint(ckpt), True, 0)
+                    replay_ckpt = self._row_to_checkpoint(ckpt)
+                    binding = self.get_roll_binding(str(roll_id)) if roll_id else None
+                    return BatchCommitReceipt(
+                        batch_id, replay_ckpt, True, 0, str(roll_id),
+                        replay_ckpt.version_id, binding is not None,
+                    )
                 self._conn.execute("DELETE FROM committed_roll_batches WHERE batch_id = ? AND status = 'rolled_back'", (batch_id,))
 
             active_recipe = self._conn.execute(
@@ -240,8 +320,41 @@ class RecipeVaultService:
             ).fetchone()
             if active_recipe is None or active_ckpt is None:
                 raise OptimisticLockError("vault has no active recipe or checkpoint")
-            if int(active_recipe["version_id"]) != int(expected_version_id):
-                raise OptimisticLockError(f"recipe version mismatch: expected {expected_version_id}, active {active_recipe['version_id']}")
+
+            all_roll_ids: Tuple[str, ...] = tuple(
+                sorted({str(rid) for rid in ([roll_id] if roll_id else []) + list(roll_ids) if rid})
+            )
+
+            pinned_version_id: int | None = None
+            recipe_pinned = False
+            for rid in all_roll_ids:
+                binding_row = self._conn.execute(
+                    "SELECT * FROM roll_recipe_bindings WHERE roll_id = ?", (rid,)
+                ).fetchone()
+                if binding_row is None:
+                    self._conn.execute(
+                        "INSERT INTO roll_recipe_bindings (roll_id, recipe_version_id, first_batch_id, pinned_ts) "
+                        "VALUES (?, ?, ?, ?)",
+                        (rid, int(active_recipe["version_id"]), str(batch_id), ts),
+                    )
+                elif rid == str(roll_id):
+                    # Primary roll already existed: it continues on its previously pinned recipe.
+                    pinned_version_id = int(binding_row["recipe_version_id"])
+                    recipe_pinned = True
+
+            if all_roll_ids and pinned_version_id is None:
+                # Primary roll was either newly pinned or roll_id was omitted; resolve explicitly.
+                primary_row = self._conn.execute(
+                    "SELECT * FROM roll_recipe_bindings WHERE roll_id = ?",
+                    (str(roll_id) if roll_id else all_roll_ids[0],),
+                ).fetchone()
+                pinned_version_id = int(primary_row["recipe_version_id"])
+
+            effective_version_id = pinned_version_id if pinned_version_id is not None else int(expected_version_id)
+            if effective_version_id != int(expected_version_id):
+                raise OptimisticLockError(
+                    f"recipe version mismatch: expected {expected_version_id}, resolved {effective_version_id}"
+                )
             if int(active_ckpt["step_index"]) != int(expected_step_index):
                 raise OptimisticLockError(f"checkpoint step mismatch: expected {expected_step_index}, active {active_ckpt['step_index']}")
 
@@ -249,26 +362,29 @@ class RecipeVaultService:
             ckpt_cur = self._conn.execute(
                 "INSERT INTO shrink_checkpoints (version_id, step_index, bias, coeffs_json, l2_reg, "
                 "base_lr, batch_digest, is_active, created_ts) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
-                (int(expected_version_id), int(new_step_index), float(bias), json.dumps([float(v) for v in coeffs]),
+                (int(effective_version_id), int(new_step_index), float(bias), json.dumps([float(v) for v in coeffs]),
                  float(l2_reg), float(base_lr), payload_digest, ts),
             )
             ckpt_id = int(ckpt_cur.lastrowid)
             self._conn.execute(
                 "INSERT INTO committed_roll_batches (batch_id, version_id, checkpoint_id, sample_count, "
                 "effective_weight, payload_digest, status, committed_ts) VALUES (?, ?, ?, ?, ?, ?, 'committed', ?)",
-                (batch_id, int(expected_version_id), ckpt_id, int(sample_count), float(effective_weight), payload_digest, ts),
+                (batch_id, int(effective_version_id), ckpt_id, int(sample_count), float(effective_weight), payload_digest, ts),
             )
             q_count = 0
-            for roll_id, zone_id, reason, metric_val, threshold in quarantines:
+            for q_roll_id, zone_id, reason, metric_val, threshold in quarantines:
                 self._conn.execute(
                     "INSERT INTO quarantined_zones (batch_id, roll_id, zone_id, reason, metric_value, "
                     "threshold, status, created_ts) VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
-                    (batch_id, roll_id, zone_id, reason, float(metric_val), float(threshold), ts),
+                    (batch_id, q_roll_id, zone_id, reason, float(metric_val), float(threshold), ts),
                 )
                 q_count += 1
             new_ckpt = self._conn.execute("SELECT * FROM shrink_checkpoints WHERE checkpoint_id = ?", (ckpt_id,)).fetchone()
             self._conn.execute("COMMIT;")
-            return BatchCommitReceipt(batch_id, self._row_to_checkpoint(new_ckpt), False, q_count)
+            return BatchCommitReceipt(
+                batch_id, self._row_to_checkpoint(new_ckpt), False, q_count,
+                str(roll_id), int(effective_version_id), recipe_pinned,
+            )
         except Exception:
             self._conn.execute("ROLLBACK;")
             raise

@@ -48,6 +48,20 @@ Database mode: `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA f
 - `shrink_checkpoints`: model parameter checkpoints pinned to `version_id` (`checkpoint_id`, `version_id`, `step_index`, `bias`, `coeffs_json`, `l2_reg`, `base_lr`, `batch_digest`, `is_active`, `created_ts`).
 - `committed_roll_batches`: idempotency and audit ledger (`batch_id`, `version_id`, `checkpoint_id`, `sample_count`, `effective_weight`, `payload_digest`, `status`, `committed_ts`).
 - `quarantined_zones`: isolated oven-zone anomalies linked to batch/checkpoint lifecycle (`quarantine_id`, `batch_id`, `roll_id`, `zone_id`, `reason`, `metric_value`, `threshold`, `created_ts`).
+- `roll_recipe_bindings`: roll-to-recipe pin registry (`roll_id` PRIMARY KEY, `recipe_version_id`, `first_batch_id`, `pinned_ts`). A roll is pinned to the recipe active at its first committed batch and every continuation batch keeps scaling with that pinned version, even after a later recipe switch. Unseen rolls are pinned to the currently active recipe inside the commit transaction.
+
+### Roll–Recipe Pinning and Continuation Rules
+
+- Each batch resolves one scaling recipe per distinct `roll_id`: a known roll uses its pinned `recipe_version_id`; an unseen roll uses the active recipe and creates its binding atomically on commit.
+- A continuation batch whose `expected_version_id` disagrees with the roll's pinned version is rejected with `409` (`OptimisticLockError`). The linear `expected_step_index` lock is still enforced, so stale or out-of-order continuations are rejected regardless of recipe pinning.
+- Recipe switching activates the new recipe and seeds a matching checkpoint that carries forward the current weights and `step_index`, keeping the step lineage and rollback history coherent.
+- Batches, checkpoints, and reconciliation digests all carry the effective `recipe_version_id`, so every verifiable result states the recipe that produced it.
+- Rollback never deletes a `roll_recipe_bindings` row: the rolled-back roll remains attributable to its recipe of record and may recommit cleanly on that same pinned recipe.
+
+### Reconciliation View Purity
+
+- The in-memory "latest digest" cursor only advances after a batch is actually committed (not on a hold or a `409`), and idempotent replays never move it backwards.
+- `GET /api/film/reconcile` hides any digest whose batch is no longer in force (`status != 'committed'`); a rollback invalidates the cursor and isolates rolled-back quarantines, so the current reconciliation view only ever reports still-effective batches.
 
 ## 4. CLI & HTTP API Contracts
 
@@ -62,7 +76,7 @@ Database mode: `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA f
 
 - `GET /healthz` -> `200 {"status": "ok", "active_version_id": ..., "active_step_index": ...}`
 - `GET /routes` -> `200 {"routes": [...]}`
-- `POST /api/film/batches` -> Ingests `{"batch_id", "cutoff_ts", "expected_version_id", "expected_step_index", "micro_batch_size", "records": [...]}`; returns `200` on commit/idempotent replay, `409` on optimistic lock or batch conflict, `422` on reconciliation hold or invalid payload.
-- `GET /api/film/versions` -> `200 {"recipes": [...], "active_checkpoint": ..., "checkpoints": [...], "batches": [...]}`
-- `POST /api/film/rollback` -> Rolls back to `{"target_checkpoint_id", "reason"}`; returns `200` with restored checkpoint or `404` if missing.
-- `GET /api/film/reconcile` -> `200 {"latest_digest": ..., "quarantined_zones": [...]}`
+- `POST /api/film/batches` -> Ingests `{"batch_id", "cutoff_ts", "expected_version_id", "expected_step_index", "micro_batch_size", "records", [...]}`; resolves each roll's pinned recipe, returns `200` on commit/idempotent replay (response adds `roll_id`, `recipe_version_id`, `recipe_name`, `recipe_pinned`), `409` on optimistic lock, pinned-recipe mismatch, or batch conflict, `422` on reconciliation hold or invalid payload. Holds and `409`s do not move the latest reconciliation cursor.
+- `GET /api/film/versions` -> `200 {"recipes": [...], "active_checkpoint": ..., "checkpoints": [...], "batches": [...], "roll_bindings": [...]}` where `roll_bindings` is the auditable roll-to-pinned-recipe registry.
+- `POST /api/film/rollback` -> Rolls back to `{"target_checkpoint_id", "reason"}`; returns `200` with restored checkpoint or `404` if missing. Rollback invalidates the latest reconciliation digest and restores the target checkpoint's recipe as active, while roll-recipe pins remain intact.
+- `GET /api/film/reconcile` -> `200 {"latest_digest": ..., "quarantined_zones": [...]}`; `latest_digest` is empty once its batch is rolled back or otherwise no longer in force.

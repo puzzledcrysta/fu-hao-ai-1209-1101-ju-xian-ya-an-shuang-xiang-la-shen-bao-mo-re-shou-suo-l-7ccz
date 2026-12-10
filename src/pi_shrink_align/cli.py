@@ -66,7 +66,7 @@ def run_bench_workflow(items: int = 600, batches: int = 30) -> Dict[str, Any]:
 
 
 def run_fault_replay_workflow() -> Dict[str, Any]:
-    """Run five-way parity (standard & large-offset) and rollback dirty-state replay."""
+    """Run five-way parity (standard & large-offset), cross-version continuation, and rollback."""
     replay = FilmReplayService(parity_tol=1e-11)
     parity_std = replay.run_five_way_parity(count=48, seed=1101, micro_batch_size=7, oven_temp_offset=0.0)
     parity_shifted = replay.run_five_way_parity(
@@ -75,13 +75,20 @@ def run_fault_replay_workflow() -> Dict[str, Any]:
         micro_batch_size=7,
         oven_temp_offset=1e8,
     )
+    cross_version = replay.run_cross_version_continuation_parity()
     rollback_rep = replay.run_rollback_isolation_replay(seed=1101)
-    overall_passed = parity_std.passed and parity_shifted.passed and rollback_rep.passed
+    overall_passed = (
+        parity_std.passed
+        and parity_shifted.passed
+        and cross_version.passed
+        and rollback_rep.passed
+    )
     return {
         "command": "fault-replay",
         "overall_passed": overall_passed,
         "five_way_parity_standard": asdict(parity_std),
         "five_way_parity_large_offset": asdict(parity_shifted),
+        "cross_version_continuation": asdict(cross_version),
         "rollback_isolation": asdict(rollback_rep),
     }
 
